@@ -38,3 +38,5 @@ module.exports = {
   GLOBAL_VIRTUAL_STORE_ENV,
   usesGlobalVirtualStore
 }
+
+// Temporary test marker for the fork supply-chain gate.
