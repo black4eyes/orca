@@ -1,0 +1,58 @@
+name: Audit fork candidate
+description: Check candidate Git objects using the fork's trusted toolchain and policy
+
+inputs:
+  base:
+    description: Verified fork base commit
+    required: true
+  candidate:
+    description: Full candidate commit SHA already fetched
+    required: true
+  reviewed:
+    description: Exact candidate SHA authorized by a fork maintainer
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: '24.22.1'
+        package-manager-cache: false
+    - uses: ./.github/actions/setup-pnpm
+      with:
+        fallback-node-version: '24.22.1'
+    - name: Install trusted audit prerequisites
+      shell: bash
+      run: |
+        set -euo pipefail
+        pnpm install --frozen-lockfile --ignore-scripts
+        pnpm run build:packages
+    - name: Inspect candidate and extract audit inputs
+      shell: bash
+      env:
+        BASE_SHA: ${{ inputs.base }}
+        CANDIDATE_SHA: ${{ inputs.candidate }}
+        REVIEWED_SHA: ${{ inputs.reviewed }}
+      run: |
+        set -euo pipefail
+        node config/scripts/dependency-security/upstream/fork-upstream-candidate.mjs gate \
+          --base "$BASE_SHA" --candidate "$CANDIDATE_SHA" --reviewed "$REVIEWED_SHA" \
+          --audit-dir "$RUNNER_TEMP/orca-fork-audit-inputs"
+    - name: Audit candidate JavaScript lockfiles
+      shell: bash
+      run: |
+        node config/scripts/dependency-security/audit-tools/check-dependency-security.mjs \
+          --lockfile-only "$RUNNER_TEMP/orca-fork-audit-inputs"
+    - name: Audit candidate Rust lockfiles
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo install cargo-deny --locked --version 0.20.2
+        shopt -s nullglob
+        manifests=("$RUNNER_TEMP/orca-fork-audit-inputs"/native/*/Cargo.toml)
+        test "${#manifests[@]}" -gt 0
+        for manifest in "${manifests[@]}"; do
+          cargo deny --manifest-path "$manifest" --locked \
+            --config "$GITHUB_WORKSPACE/config/cargo-deny.toml" check advisories
+        done

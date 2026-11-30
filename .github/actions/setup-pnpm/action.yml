@@ -6,6 +6,10 @@ inputs:
     description: Repository-relative manifest declaring the pinned packageManager.
     required: false
     default: package.json
+  fallback-node-version:
+    description: Node version for the fallback installer.
+    required: false
+    default: '24'
 
 runs:
   using: composite
@@ -13,16 +17,16 @@ runs:
     - name: Setup pnpm
       id: primary
       continue-on-error: true
-      uses: pnpm/setup@v2
+      uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2
       with:
         package-json-file: ${{ inputs.package-json-file }}
         install: false
 
     - name: Setup Node.js for the npm fallback
       if: steps.primary.outcome == 'failure'
-      uses: actions/setup-node@v6
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
       with:
-        node-version: '24'
+        node-version: ${{ inputs.fallback-node-version }}
         package-manager-cache: false
 
     # npm resolves full packuments; pnpm/setup's version endpoint can stall independently.

@@ -1,5 +1,6 @@
 import { runProcessSync } from '@orca/process-host'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -27,7 +28,11 @@ export function readSecurityAudit(result) {
   return report
 }
 
-export function checkDependencySecurity(root = ROOT, workspaces = AUDIT_WORKSPACES) {
+export function checkDependencySecurity(
+  root = ROOT,
+  workspaces = AUDIT_WORKSPACES,
+  { lockfileOnly = false } = {}
+) {
   const exceptions = securityExceptions.parse(
     JSON.parse(readFileSync(join(ROOT, 'config/dependency-security-exceptions.json'), 'utf8'))
   )
@@ -38,7 +43,13 @@ export function checkDependencySecurity(root = ROOT, workspaces = AUDIT_WORKSPAC
   let passed = true
   for (const workspace of workspaces) {
     const report = { workspace, checkedAt: new Date().toISOString() }
+    let isolated
     try {
+      const candidate = join(root, workspace)
+      if (lockfileOnly) {
+        isolated = mkdtempSync(join(tmpdir(), 'orca-fork-audit-'))
+        copyFileSync(join(candidate, 'pnpm-lock.yaml'), join(isolated, 'pnpm-lock.yaml'))
+      }
       const result = runProcessSync({
         program: command,
         args: [
@@ -48,7 +59,7 @@ export function checkDependencySecurity(root = ROOT, workspaces = AUDIT_WORKSPAC
           '--ignore-pnpmfile',
           '--registry=https://registry.npmjs.org'
         ],
-        cwd: join(root, workspace),
+        cwd: isolated ?? candidate,
         timeoutMs: 120_000,
         maxOutputBytes: 32 * 1024 * 1024
       })
@@ -67,6 +78,10 @@ export function checkDependencySecurity(root = ROOT, workspaces = AUDIT_WORKSPAC
       report.error = error.message
       console.error(`${workspace}: ${error.message}`)
       passed = false
+    } finally {
+      if (isolated) {
+        rmSync(isolated, { recursive: true, force: true })
+      }
     }
     const name = workspace === '.' ? 'desktop' : workspace.replaceAll('/', '-')
     writeFileSync(join(reportDir, `${name}.json`), `${JSON.stringify(report, null, 2)}\n`)
@@ -76,12 +91,15 @@ export function checkDependencySecurity(root = ROOT, workspaces = AUDIT_WORKSPAC
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const workspaces = process.argv.slice(3)
+  const args = process.argv.slice(2)
+  const lockfileOnly = args[0] === '--lockfile-only'
+  const [root, ...workspaces] = lockfileOnly ? args.slice(1) : args
   if (workspaces.some((workspace) => !AUDIT_WORKSPACES.includes(workspace))) {
     throw new Error('Unknown dependency audit workspace')
   }
   process.exitCode = checkDependencySecurity(
-    resolve(process.argv[2] ?? ROOT),
-    workspaces.length ? workspaces : AUDIT_WORKSPACES
+    resolve(root ?? ROOT),
+    workspaces.length ? workspaces : AUDIT_WORKSPACES,
+    { lockfileOnly }
   )
 }

@@ -1,0 +1,65 @@
+name: Fork upstream security
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions: {}
+
+concurrency:
+  group: fork-upstream-security-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    if: github.repository != 'stablyai/orca' && github.base_ref == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Fetch exact PR head without checking it out
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ && "$CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch \
+            --no-tags --no-recurse-submodules origin "+refs/pull/$PR_NUMBER/head:refs/orca-candidate/pr"
+          test "$(git rev-parse refs/orca-candidate/pr)" = "$CANDIDATE_SHA"
+      - uses: ./.github/actions/audit-fork-candidate
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          candidate: ${{ github.event.pull_request.head.sha }}
+          reviewed: ${{ vars.FORK_REVIEWED_CANDIDATE_SHA }}
+
+  report:
+    if: always() && !cancelled() && github.repository != 'stablyai/orca' && github.base_ref == github.event.repository.default_branch
+    needs: audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Publish the required status on the checked SHA
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+          AUDIT_RESULT: ${{ needs.audit.result }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          state=failure
+          if [[ "$AUDIT_RESULT" == success ]]; then state=success; fi
+          gh api --silent --method POST "repos/$GITHUB_REPOSITORY/statuses/$CANDIDATE_SHA" \
+            -f state="$state" -f context=orca-fork/supply-chain \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          test "$state" = success
