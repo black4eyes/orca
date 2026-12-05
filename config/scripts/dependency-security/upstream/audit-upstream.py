@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -165,22 +166,90 @@ extractForkAuditInputs(repo,candidate,'inputs');
     call([*git[:git.index("--git-dir")], "clone", "--quiet", "--depth=1", "--template=",
           "https://github.com/rubysec/ruby-advisory-db.git", db])
     result["rubysec_revision"] = call(["git", "-C", db, "rev-parse", "HEAD"]).decode().strip()
-    ruby_json = run / "ruby.json"
-    rc = call(["/usr/bin/ruby", "-I" + str(TOOLS / "gems/gems/bundler-2.4.22/lib"),
-               TOOLS / "gems/gems/bundler-audit-0.9.3/bin/bundler-audit",
-               "check", "--database", db, "--format", "json", "--output", ruby_json],
-              log="ruby.log", cwd=ruby_dir)
-    issues = json.loads(ruby_json.read_text())["results"]
+    issues = ruby_findings(call, ruby_dir, db, run / "ruby.json", "ruby.log")
     result["ruby_findings"] = len(issues)
-    if rc != int(bool(issues)):
-        problems.append("Incomplete Ruby audit")
     if problems:
         raise ValueError(", ".join(problems))
+    if blockers or issues:
+        compare_blockers(run, odb, base, reports, issues, db, node, git, call, result)
     if blockers or issues:
         return "BLOCKED", 1
     if changes["sensitivePaths"]:
         return "REVIEW_REQUIRED", 2
     return "AUTOMATED_CHECKS_PASSED", 0
+
+
+def ruby_findings(call, cwd, db, output, log):
+    rc = call(["/usr/bin/ruby", "-I" + str(TOOLS / "gems/gems/bundler-2.4.22/lib"),
+               TOOLS / "gems/gems/bundler-audit-0.9.3/bin/bundler-audit",
+               "check", "--database", db, "--format", "json", "--output", output],
+              log=log, cwd=cwd)
+    issues = json.loads(output.read_text())["results"]
+    if rc != int(bool(issues)):
+        raise ValueError("Incomplete Ruby audit")
+    return issues
+
+
+def compare_blockers(run, odb, base, reports, issues, db, node, git, call, result):
+    """Recheck only affected ecosystems against the recorded upstream baseline."""
+    before = run / "baseline"
+    before.mkdir()
+    rows = []
+    affected = [r for r in reports if any(f["blocking"] for f in r["findings"])]
+    if affected:
+        for path in POLICY_FILES:
+            dest = before / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(run / path, dest)
+        (before / "node_modules").symlink_to(TOOLS / "node_modules", target_is_directory=True)
+        extract = """
+import {extractForkAuditInputs} from './config/scripts/dependency-security/upstream/fork-upstream-candidate.mjs';
+extractForkAuditInputs(process.argv[1],process.argv[2],'inputs');
+"""
+        call([node, "--input-type=module", "-e", extract, str(odb), base], cwd=before)
+        workspaces = [r["workspace"] for r in affected]
+        rc = call([node, POLICY_FILES[1], "--lockfile-only", before / "inputs", *workspaces],
+                  cwd=before, log="baseline-pnpm.log", timeout=750)
+        previous = {}
+        for path in (before / "tmp/dependency-security").glob("*.json"):
+            report = json.loads(path.read_text())
+            previous[report["workspace"]] = report
+        if (rc not in (0, 1) or set(previous) != set(workspaces)
+                or any("error" in r for r in previous.values())):
+            raise ValueError("Incomplete baseline pnpm comparison")
+        for report in affected:
+            workspace = report["workspace"]
+            advisories = {a["github_advisory_id"]: a for a in report["audit"]["advisories"].values()}
+            for f in report["findings"]:
+                if f["blocking"]:
+                    baseline_versions = sorted({b["version"] for b in previous[workspace]["findings"]
+                                                if b["blocking"] and b["package"] == f["package"]
+                                                and b["advisory"] == f["advisory"]})
+                    rows.append(dict(ecosystem="npm", workspace=workspace, package=f["package"],
+                                     version=f["version"], advisory=f["advisory"],
+                                     baseline_blocked_versions=baseline_versions,
+                                     patched_range=advisories[f["advisory"]].get("patched_versions")))
+    if issues:
+        old_lock = call([*git, "cat-file", "blob", base + ":mobile/Gemfile.lock"])
+        if old_lock == (run / "ruby-input/Gemfile.lock").read_bytes():
+            prior_issues = issues
+        else:
+            (before / "Gemfile.lock").write_bytes(old_lock)
+            (before / "Gemfile").write_text("")
+            prior_issues = ruby_findings(call, before, db, before / "ruby.json", "baseline-ruby.log")
+        for issue in issues:
+            if issue["type"] != "unpatched_gem":
+                rows.append(dict(ecosystem="ruby", workspace="mobile", source_issue=issue["type"]))
+                continue
+            gem, advisory = issue["gem"], issue["advisory"]
+            prior = sorted({x["gem"]["version"] for x in prior_issues
+                            if x["type"] == "unpatched_gem" and x["gem"]["name"] == gem["name"]
+                            and x["advisory"]["id"] == advisory["id"]})
+            rows.append(dict(ecosystem="ruby", workspace="mobile", package=gem["name"],
+                             version=gem["version"], advisory=advisory["id"],
+                             baseline_blocked_versions=prior, patched_range=advisory.get("patched_versions")))
+    (run / "dependency-review.json").write_text(json.dumps(rows, indent=2) + "\n")
+    result["dependency_review"] = "dependency-review.json"
 
 
 def main():
