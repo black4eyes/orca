@@ -33,7 +33,7 @@ LOCK_NAMES = {"pnpm-lock.yaml", "Cargo.lock", "Cargo.toml", "package-lock.json",
               "poetry.lock", "go.sum", "Gemfile.lock"}
 
 
-def audit(run, repo, requested, result):
+def audit(run, repo, requested, result, release_tag=None):
     env = {
         "HOME": str(Path.home()), "PATH": str(TOOLS / "bin") + os.pathsep + os.defpath,
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
@@ -81,8 +81,21 @@ def audit(run, repo, requested, result):
     for sha in (base, candidate):
         if not re.fullmatch("[0-9a-f]{40}", sha):
             raise ValueError("Expected a full lowercase commit SHA")
+    main_anchor = candidate
+    if release_tag is not None:
+        if not requested or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", release_tag):
+            raise ValueError("A release audit requires a vX.Y.Z tag and an explicit candidate SHA")
+        call([*git, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+              UPSTREAM, "refs/tags/" + release_tag + ":refs/audit/release"])
+        tagged = call([*git, "rev-parse", "refs/audit/release^{commit}"]).decode().strip()
+        if tagged != candidate:
+            raise ValueError("Official release tag does not match the requested candidate SHA")
+        main_anchor = call([*git, "merge-base", candidate, tip]).decode().strip()
+        call([*git, "merge-base", "--is-ancestor", base, main_anchor])
+        commits = call([*git, "rev-list", "--reverse", tip + ".." + candidate]).decode().splitlines()
+        result.update(release_tag=release_tag, main_merge_base=main_anchor, release_only_commits=commits)
     initial_base = call([*git, "show", TOOL_REV + ":config/fork-upstream.sha"]).decode().strip()
-    for a, b in ((TOOL_REV, fork), (initial_base, base), (base, candidate), (candidate, tip)):
+    for a, b in ((TOOL_REV, fork), (initial_base, base), (base, candidate), (main_anchor, tip)):
         call([*git, "merge-base", "--is-ancestor", a, b])
     changed_tools = call([*git, "diff", "--name-only", TOOL_REV, fork, "--", *TOOL_INPUTS])
     if changed_tools:
@@ -174,7 +187,7 @@ extractForkAuditInputs(repo,candidate,'inputs');
         compare_blockers(run, odb, base, reports, issues, db, node, git, call, result)
     if blockers or issues:
         return "BLOCKED", 1
-    if changes["sensitivePaths"]:
+    if changes["sensitivePaths"] or result.get("release_only_commits"):
         return "REVIEW_REQUIRED", 2
     return "AUTOMATED_CHECKS_PASSED", 0
 
@@ -255,7 +268,8 @@ extractForkAuditInputs(process.argv[1],process.argv[2],'inputs');
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.home() / "workspace/orca")
-    parser.add_argument("--candidate", help="Full SHA on the official main history (default: tip)")
+    parser.add_argument("--candidate", help="Full official candidate SHA (default: main tip)")
+    parser.add_argument("--release-tag", help="Verify an official release tag against --candidate")
     args = parser.parse_args()
     os.umask(0o077)
     reports = STATE / "reports"
@@ -265,7 +279,7 @@ def main():
     result = dict(started=started.isoformat(), upstream=UPSTREAM, fork_url=FORK,
                   policy=TOOL_REV, report=str(run))
     try:
-        status, code = audit(run, args.repo.resolve(), args.candidate, result)
+        status, code = audit(run, args.repo.resolve(), args.candidate, result, args.release_tag)
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
         status, code = "ERROR", 3
         result["error"] = str(exc)[:500]
